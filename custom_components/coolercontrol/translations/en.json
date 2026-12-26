@@ -1,0 +1,123 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to CoolerControl",
+        "description": "Create an access token in CoolerControl under Access, Access Tokens. Leave Write Access off unless you want to control cooling from Home Assistant.",
+        "data": {"host": "Host", "port": "Port", "token": "Access token", "use_tls": "Use HTTPS"},
+        "data_description": {
+          "host": "Name or IP address of the computer that runs CoolerControl.",
+          "use_tls": "Turn this off only when Home Assistant runs on the same computer. Without HTTPS, anyone on the network can read the token."
+        }
+      },
+      "reconfigure": {
+        "title": "Change the connection",
+        "data": {"host": "Host", "port": "Port", "token": "Access token", "use_tls": "Use HTTPS"}
+      },
+      "certificate": {
+        "title": "Confirm the certificate",
+        "description": "{host} uses a certificate that no authority vouches for, which is normal for CoolerControl. Its SHA-256 fingerprint is:\n\n`{fingerprint}`\n\nTo be sure you are talking to the right computer, compare it with the output of this command on that computer:\n\n`{command}`\n\nHome Assistant will accept only this certificate from now on. If you are being asked again and did not replace the certificate yourself, find out why before you continue."
+      },
+      "reauth_confirm": {
+        "title": "Reconnect to {host}",
+        "description": "CoolerControl refused the access token, or its certificate has changed. Enter a valid token. If the certificate has changed, you can check the new one next.",
+        "data": {"token": "Access token"}
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect. Check the address, and that CoolerControl listens on the network and not only on localhost.",
+      "invalid_auth": "CoolerControl refused the token.",
+      "tls_required": "This computer accepts only HTTPS from the network. Turn on Use HTTPS.",
+      "unknown": "Unexpected answer. The Home Assistant log has details."
+    },
+    "abort": {
+      "already_configured": "This computer is already set up.",
+      "reauth_successful": "Reconnected.",
+      "reconfigure_successful": "The connection was changed."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "CoolerControl options",
+        "data": {
+          "enable_control": "Allow control from Home Assistant",
+          "pump_channels": "Pumps",
+          "min_pump_duty": "Lowest manual duty for pumps",
+          "min_fan_duty": "Lowest manual duty for fans",
+          "update_interval": "Update interval"
+        },
+        "data_description": {
+          "enable_control": "Adds selectors for modes and profiles, manual duty, resets and alert switches. Needs a token with Write Access. Anyone who can use these entities can change the cooling of this computer.",
+          "pump_channels": "Pumps on a normal fan header are not recognized by themselves. Pick them here so they get the higher minimum.",
+          "min_pump_duty": "Limits manual duty set from Home Assistant. It does not limit CoolerControl profiles or modes.",
+          "update_interval": "How often readings are written. Alerts and failures always arrive at once."
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not check the token. Is the computer on?",
+      "token_read_only": "The token is read-only. Create one with Write Access, enter it with Reconfigure, then turn this on."
+    },
+    "abort": {
+      "not_connected": "The computer is not connected. Options are available when it is."
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "connection": {"name": "Connection"},
+      "sensor_problem": {"name": "Sensor problem"},
+      "safe_mode": {"name": "Safe mode"}
+    },
+    "event": {
+      "alert": {
+        "name": "Alert",
+        "state_attributes": {
+          "event_type": {"state": {"triggered": "Triggered", "cleared": "Cleared", "error": "Sensor unreadable"}}
+        }
+      }
+    },
+    "select": {"mode": {"name": "Mode"}},
+    "sensor": {
+      "active_mode": {"name": "Active mode"},
+      "power_profile": {"name": "Power profile"},
+      "log_errors": {"name": "Log errors", "unit_of_measurement": "errors"},
+      "log_warnings": {"name": "Log warnings", "unit_of_measurement": "warnings"}
+    }
+  },
+  "exceptions": {
+    "control_disabled": {"message": "Control of {host} is turned off. Turn it on in the options of the CoolerControl integration."},
+    "token_read_only": {"message": "The access token for {host} is read-only."},
+    "option_gone": {"message": "{option} no longer exists in CoolerControl."},
+    "shutdown_unreadable": {"message": "Not changed. {channel} cannot be read, so it is not certain that this shutdown alert is safe to turn on."},
+    "shutdown_immediate": {"message": "Not changed. {channel} is at {value}, outside {min} to {max}, so this alert would shut the computer down within a minute, and again after every start."},
+    "device_not_found": {"message": "This is not a connected CoolerControl device."},
+    "no_such_channel": {"message": "No such lighting channel. Available: {options}"},
+    "no_such_lighting_mode": {"message": "No such lighting mode. Available: {options}"},
+    "color_count": {"message": "This lighting mode needs {min} to {max} colors."}
+  },
+  "services": {
+    "set_alert": {
+      "name": "Change alert",
+      "description": "Changes the thresholds or behavior of a CoolerControl alert.",
+      "fields": {
+        "min": {"name": "Minimum", "description": "The alert triggers below this value."},
+        "max": {"name": "Maximum", "description": "The alert triggers above this value."},
+        "enabled": {"name": "Enabled", "description": "Whether CoolerControl evaluates the alert."},
+        "shutdown_on_activation": {"name": "Shut down", "description": "Shut the computer down one minute after the alert triggers. Refused if it would trigger right away."}
+      }
+    },
+    "set_lighting": {
+      "name": "Set lighting",
+      "description": "Sets a lighting mode on a device with controllable lights.",
+      "fields": {
+        "device_id": {"name": "Device", "description": "The CoolerControl device."},
+        "channel": {"name": "Channel", "description": "The lighting channel."},
+        "mode": {"name": "Mode", "description": "The name of a lighting mode. A wrong name gives an error that lists the valid ones."},
+        "colors": {"name": "Colors", "description": "A list of red, green and blue values."},
+        "speed": {"name": "Speed", "description": "Animation speed, if the mode has one."},
+        "backward": {"name": "Backward", "description": "Reverse the animation, if the mode allows it."}
+      }
+    }
+  }
+}

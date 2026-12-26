@@ -1,0 +1,54 @@
+set_alert:
+  target:
+    entity:
+      integration: coolercontrol
+      domain: binary_sensor
+  fields:
+    min:
+      selector:
+        number:
+          min: 0
+          max: 100000
+          step: any
+          mode: box
+    max:
+      selector:
+        number:
+          min: 0
+          max: 100000
+          step: any
+          mode: box
+    enabled:
+      selector:
+        boolean:
+    shutdown_on_activation:
+      selector:
+        boolean:
+set_lighting:
+  fields:
+    device_id:
+      required: true
+      selector:
+        device:
+          integration: coolercontrol
+    channel:
+      required: true
+      example: ring
+      selector:
+        text:
+    mode:
+      required: true
+      example: fixed
+      selector:
+        text:
+    colors:
+      example: "[[255, 0, 0], [0, 0, 255]]"
+      selector:
+        object:
+    speed:
+      example: normal
+      selector:
+        text:
+    backward:
+      selector:
+        boolean:

@@ -1,0 +1,13 @@
+{
+  "domain": "coolercontrol",
+  "name": "CoolerControl",
+  "codeowners": ["@rahlquist"],
+  "config_flow": true,
+  "documentation": "https://github.com/rahlquist/ha-coolercontrol",
+  "integration_type": "device",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/rahlquist/ha-coolercontrol/issues",
+  "loggers": ["custom_components.coolercontrol"],
+  "requirements": [],
+  "version": "1.0.0"
+}
