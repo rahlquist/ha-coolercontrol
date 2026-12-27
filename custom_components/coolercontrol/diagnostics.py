@@ -8,8 +8,10 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.const import CONF_HOST, CONF_TOKEN
 from homeassistant.core import HomeAssistant
 
-from .const import CONF_FINGERPRINT
+from .const import CONF_CLIENT_ID, CONF_FINGERPRINT, CONF_KEY
 from .coordinator import CoolerControlConfigEntry
+
+SECRETS = {CONF_TOKEN, CONF_HOST, CONF_FINGERPRINT, CONF_CLIENT_ID, CONF_KEY}
 
 
 async def async_get_config_entry_diagnostics(
@@ -19,9 +21,11 @@ async def async_get_config_entry_diagnostics(
     coordinator = entry.runtime_data
     data = coordinator.data
     return {
-        "entry": async_redact_data(dict(entry.data), {CONF_TOKEN, CONF_HOST, CONF_FINGERPRINT}),
+        "entry": async_redact_data(dict(entry.data), SECRETS),
         "options": dict(entry.options),
         "connected": coordinator.connected,
+        "proxy": data.proxy_version,
+        "control": data.control,
         "daemon": data.health.get("details"),
         "devices": list(data.devices.values()),
         "readings": {

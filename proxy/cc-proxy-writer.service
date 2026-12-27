@@ -1,0 +1,62 @@
+[Unit]
+Description=Secure proxy for CoolerControl (changes, no network port)
+Documentation=https://github.com/rahlquist/ha-coolercontrol
+After=coolercontrold.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=30
+User=cc-proxy-writer
+Group=cc-proxy-writer
+LoadCredential=write_token:/etc/cc-proxy/write.token
+LoadCredential=totp:/etc/cc-proxy/totp.secret
+ExecStart=@PYTHON@ -I /usr/local/lib/cc-proxy/cc_proxy.py writer
+Restart=always
+RestartSec=5
+StateDirectory=cc-proxy-writer
+RuntimeDirectory=cc-proxy-writer
+RuntimeDirectoryMode=0750
+StateDirectoryMode=0700
+UMask=0077
+
+# It only talks to CoolerControl on this computer.
+IPAccounting=yes
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+MemoryMax=128M
+CPUQuota=25%
+TasksMax=32
+LimitNOFILE=256
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateMounts=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target
