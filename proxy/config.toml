@@ -1,0 +1,15 @@
+# CoolerControl proxy. Restart both services after a change:
+#   sudo systemctl restart cc-proxy cc-proxy-writer
+
+# The LAN address of this computer. The proxy listens on this address only.
+listen = "@LISTEN@"
+port = 11990
+
+# CoolerControl. Only an address on this computer is accepted.
+daemon = "http://127.0.0.1:11987"
+
+# The longest login, in hours: 1, 2, 5 or 10.
+max_session_hours = 10
+
+# Whether alerts that shut this computer down can be changed from Home Assistant.
+allow_shutdown_alerts = false

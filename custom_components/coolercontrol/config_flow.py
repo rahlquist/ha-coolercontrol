@@ -27,10 +27,6 @@ from homeassistant.helpers.selector import (
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
-    SelectOptionDict,
-    SelectSelector,
-    SelectSelectorConfig,
-    SelectSelectorMode,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
@@ -47,25 +43,22 @@ from .api import (
     fetch_fingerprint,
 )
 from .const import (
-    CONF_ENABLE_CONTROL,
+    CONF_CLIENT_ID,
+    CONF_COMPUTER,
+    CONF_CONNECTION,
     CONF_FINGERPRINT,
-    CONF_MIN_FAN_DUTY,
-    CONF_MIN_PUMP_DUTY,
-    CONF_PUMP_CHANNELS,
+    CONF_KEY,
+    CONF_PAIRING_CODE,
     CONF_UPDATE_INTERVAL,
     CONF_USE_TLS,
-    DEFAULT_MIN_FAN_DUTY,
-    DEFAULT_MIN_PUMP_DUTY,
+    CONNECTION_DIRECT,
+    CONNECTION_PROXY,
     DEFAULT_PORT,
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
 )
-from .coordinator import (
-    CoolerControlConfigEntry,
-    CoolerControlCoordinator,
-    channel_key,
-    looks_like_pump,
-)
+from .coordinator import CoolerControlConfigEntry
+from .proxy import PairingCode, ProxyClient, redeem
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -107,6 +100,60 @@ class CoolerControlConfigFlow(ConfigFlow, domain=DOMAIN):
         """Return the options flow."""
         return CoolerControlOptionsFlow()
 
+    # Through the proxy
+
+    async def _pair(self, text: str, errors: dict[str, str]) -> ConfigFlowResult | None:
+        """Use a pairing code. Returns the next step, or None with errors filled in."""
+        try:
+            code = PairingCode.parse(text)
+        except ValueError:
+            errors[CONF_PAIRING_CODE] = "invalid_code"
+            return None
+        if self.source == SOURCE_USER:
+            # Before the code is used up.
+            self._async_abort_entries_match({CONF_HOST: code.host, CONF_PORT: code.port})
+        client: ProxyClient | None = None
+        try:
+            client_id, key = await redeem(code)
+            client = ProxyClient(code.host, code.port, client_id, key)
+            title = (await client.definitions())["health"]["system"]["name"]
+        except CoolerControlAuthError:
+            errors["base"] = "code_refused"
+        except CoolerControlConnectionError:
+            errors["base"] = "proxy_unreachable" if client is None else "no_coolercontrol"
+        except (CoolerControlError, KeyError, TypeError):
+            _LOGGER.exception("Unexpected answer from the proxy")
+            errors["base"] = "unknown"
+        else:
+            self._data = {
+                CONF_CONNECTION: CONNECTION_PROXY,
+                CONF_HOST: code.host,
+                CONF_PORT: code.port,
+                CONF_CLIENT_ID: client_id,
+                CONF_KEY: key,
+            }
+            return self._finish(title)
+        finally:
+            if client is not None:
+                await client.close()
+        return None
+
+    async def async_step_pair(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Ask for a pairing code."""
+        errors: dict[str, str] = {}
+        if user_input is not None and (
+            result := await self._pair(user_input[CONF_PAIRING_CODE], errors)
+        ):
+            return result
+        return self.async_show_form(
+            step_id="pair",
+            data_schema=vol.Schema({vol.Required(CONF_PAIRING_CODE): TOKEN_SELECTOR}),
+            description_placeholders={"command": "sudo ccproxyctl pair --ip HOME_ASSISTANT_IP"},
+            errors=errors,
+        )
+
+    # Directly
+
     async def _connect(self, errors: dict[str, str]) -> ConfigFlowResult | None:
         """Test the collected data. Returns the next step, or None with errors filled in."""
         client = CoolerControlClient(
@@ -146,12 +193,23 @@ class CoolerControlConfigFlow(ConfigFlow, domain=DOMAIN):
         return None
 
     def _finish(self, title: str) -> ConfigFlowResult:
-        if self.source == SOURCE_REAUTH:
-            return self.async_update_reload_and_abort(self._get_reauth_entry(), data=self._data)
-        if self.source == SOURCE_RECONFIGURE:
-            return self.async_update_reload_and_abort(
-                self._get_reconfigure_entry(), data=self._data
+        self._data[CONF_COMPUTER] = title
+        if self.source != SOURCE_USER:
+            entry = (
+                self._get_reauth_entry()
+                if self.source == SOURCE_REAUTH
+                else self._get_reconfigure_entry()
             )
+            expected = entry.data.get(CONF_COMPUTER)
+            if expected is None and entry.state is ConfigEntryState.LOADED:
+                expected = entry.runtime_data.data.health["system"]["name"]
+            if expected not in (None, title):
+                # One computer's history must not continue with another's readings.
+                return self.async_abort(
+                    reason="wrong_computer",
+                    description_placeholders={"found": title, "expected": expected},
+                )
+            return self.async_update_reload_and_abort(entry, data=self._data)
         return self.async_create_entry(title=title, data=self._data)
 
     async def async_step_certificate(
@@ -184,7 +242,11 @@ class CoolerControlConfigFlow(ConfigFlow, domain=DOMAIN):
 
     def _take_address(self, user_input: dict[str, Any], previous: Mapping[str, Any]) -> None:
         """Store new connection data. A pin only survives for the address it was made for."""
-        self._data = {**user_input, CONF_HOST: _clean_host(user_input[CONF_HOST])}
+        self._data = {
+            **user_input,
+            CONF_CONNECTION: CONNECTION_DIRECT,
+            CONF_HOST: _clean_host(user_input[CONF_HOST]),
+        }
         same = all(self._data[key] == previous.get(key) for key in (CONF_HOST, CONF_PORT))
         if same and self._data[CONF_USE_TLS] and (pin := previous.get(CONF_FINGERPRINT)):
             self._data[CONF_FINGERPRINT] = pin
@@ -193,10 +255,14 @@ class CoolerControlConfigFlow(ConfigFlow, domain=DOMAIN):
 
     def _show_user(self, errors: dict[str, str]) -> ConfigFlowResult:
         return self.async_show_form(
-            step_id="user", data_schema=_connection_schema(self._data), errors=errors
+            step_id="direct", data_schema=_connection_schema(self._data), errors=errors
         )
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Choose how to connect."""
+        return self.async_show_menu(step_id="user", menu_options=["pair", "direct"])
+
+    async def async_step_direct(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Ask for the address and token."""
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -213,10 +279,21 @@ class CoolerControlConfigFlow(ConfigFlow, domain=DOMAIN):
     def _show_reconfigure(self, errors: dict[str, str]) -> ConfigFlowResult:
         defaults = self._data or self._get_reconfigure_entry().data
         return self.async_show_form(
-            step_id="reconfigure", data_schema=_connection_schema(defaults), errors=errors
+            step_id="reconfigure_direct", data_schema=_connection_schema(defaults), errors=errors
         )
 
     async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Choose how to connect from now on. The entities and their history stay."""
+        if self._get_reconfigure_entry().data.get(CONF_CONNECTION) == CONNECTION_PROXY:
+            # Never offer to weaken a connection that is already protected.
+            return await self.async_step_pair()
+        return self.async_show_menu(
+            step_id="reconfigure", menu_options=["pair", "reconfigure_direct"]
+        )
+
+    async def async_step_reconfigure_direct(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Change the address or token of a host."""
@@ -239,6 +316,8 @@ class CoolerControlConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:
         """Start after the daemon refused the connection."""
+        if entry_data.get(CONF_CONNECTION) == CONNECTION_PROXY:
+            return await self.async_step_pair()
         self._data = dict(entry_data)
         return await self.async_step_reauth_confirm()
 
@@ -248,6 +327,7 @@ class CoolerControlConfigFlow(ConfigFlow, domain=DOMAIN):
         """Ask for a token, then check the certificate again."""
         errors: dict[str, str] = {}
         if user_input is not None:
+            self._data[CONF_CONNECTION] = CONNECTION_DIRECT
             self._data[CONF_TOKEN] = user_input[CONF_TOKEN]
             if (result := await self._connect(errors)) is not None:
                 return result
@@ -255,75 +335,18 @@ class CoolerControlConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class CoolerControlOptionsFlow(OptionsFlowWithReload):
-    """Control and update settings."""
+    """The update interval."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Show the options."""
-        if self.config_entry.state is not ConfigEntryState.LOADED:
-            return self.async_abort(reason="not_connected")
-        coordinator: CoolerControlCoordinator = self.config_entry.runtime_data
-        errors: dict[str, str] = {}
         if user_input is not None:
-            for key in (CONF_UPDATE_INTERVAL, CONF_MIN_FAN_DUTY, CONF_MIN_PUMP_DUTY):
-                user_input[key] = int(user_input[key])
-            if user_input[CONF_ENABLE_CONTROL]:
-                try:
-                    if not await coordinator.client.has_write_access():
-                        errors[CONF_ENABLE_CONTROL] = "token_read_only"
-                except CoolerControlError:
-                    errors["base"] = "cannot_connect"
-            if not errors:
-                return self.async_create_entry(data=user_input)
-
-        data = coordinator.data
-        current = {**self.config_entry.options, **(user_input or {})}
-        channels = data.controllable_channels()
-        options = [
-            SelectOptionDict(
-                value=channel_key(uid, name),
-                label=f"{data.devices[uid]['name']}: {data.channel_label(uid, name)}",
+            return self.async_create_entry(
+                data={CONF_UPDATE_INTERVAL: int(user_input[CONF_UPDATE_INTERVAL])}
             )
-            for uid, name in channels
-        ]
-        known = {option["value"] for option in options}
-        guessed = [
-            channel_key(uid, name)
-            for uid, name in channels
-            if looks_like_pump(name, data.channel_label(uid, name))
-        ]
-        # Hardware that is away right now must not lose its pump protection.
-        pumps = current.get(CONF_PUMP_CHANNELS, guessed)
-        options += [SelectOptionDict(value=key, label=key) for key in pumps if key not in known]
-
-        def percent() -> NumberSelector:
-            return NumberSelector(
-                NumberSelectorConfig(
-                    min=0, max=100, step=1, unit_of_measurement="%", mode=NumberSelectorMode.SLIDER
-                )
-            )
-
+        interval = self.config_entry.options.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL)
         schema = vol.Schema(
             {
-                vol.Required(
-                    CONF_ENABLE_CONTROL, default=current.get(CONF_ENABLE_CONTROL, False)
-                ): BooleanSelector(),
-                vol.Required(CONF_PUMP_CHANNELS, default=pumps): SelectSelector(
-                    SelectSelectorConfig(
-                        options=options, multiple=True, mode=SelectSelectorMode.DROPDOWN
-                    )
-                ),
-                vol.Required(
-                    CONF_MIN_PUMP_DUTY,
-                    default=current.get(CONF_MIN_PUMP_DUTY, DEFAULT_MIN_PUMP_DUTY),
-                ): percent(),
-                vol.Required(
-                    CONF_MIN_FAN_DUTY,
-                    default=current.get(CONF_MIN_FAN_DUTY, DEFAULT_MIN_FAN_DUTY),
-                ): percent(),
-                vol.Required(
-                    CONF_UPDATE_INTERVAL,
-                    default=current.get(CONF_UPDATE_INTERVAL, DEFAULT_UPDATE_INTERVAL),
-                ): NumberSelector(
+                vol.Required(CONF_UPDATE_INTERVAL, default=interval): NumberSelector(
                     NumberSelectorConfig(
                         min=1,
                         max=300,
@@ -334,4 +357,4 @@ class CoolerControlOptionsFlow(OptionsFlowWithReload):
                 ),
             }
         )
-        return self.async_show_form(step_id="init", data_schema=schema, errors=errors)
+        return self.async_show_form(step_id="init", data_schema=schema)

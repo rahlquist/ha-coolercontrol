@@ -13,7 +13,7 @@ from .const import CONTROL_PREFIX
 from .coordinator import CoolerControlConfigEntry, CoolerControlCoordinator
 from .entity import CoolerControlEntity, async_add_dynamic
 
-PARALLEL_UPDATES = 1
+PARALLEL_UPDATES = 0
 
 
 async def async_setup_entry(
@@ -55,8 +55,13 @@ class AlertSwitch(CoolerControlEntity, SwitchEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Enable the alert."""
-        await self.coordinator.async_update_alert(self._uid, {"enabled": True})
+        await self._set_enabled(True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Disable the alert. This also cancels a shutdown it has started."""
-        await self.coordinator.async_update_alert(self._uid, {"enabled": False})
+        await self._set_enabled(False)
+
+    async def _set_enabled(self, enabled: bool) -> None:
+        await self.coordinator.async_write(
+            self._context, "set_alert", {"alert": self._uid, "enabled": enabled}
+        )

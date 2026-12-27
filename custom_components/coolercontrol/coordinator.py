@@ -3,42 +3,40 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
-from contextlib import suppress
+from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 import logging
 import random
 from typing import Any
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntry
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, Context, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .api import (
     CoolerControlAuthError,
     CoolerControlCertificateError,
     CoolerControlClient,
     CoolerControlError,
-    CoolerControlForbiddenError,
-    CoolerControlNotFoundError,
 )
 from .const import (
-    CONF_ENABLE_CONTROL,
-    CONF_MIN_FAN_DUTY,
-    CONF_MIN_PUMP_DUTY,
-    CONF_PUMP_CHANNELS,
     CONF_UPDATE_INTERVAL,
-    DEFAULT_MIN_FAN_DUTY,
-    DEFAULT_MIN_PUMP_DUTY,
     DEFAULT_UPDATE_INTERVAL,
     DOMAIN,
+    LOGIN_HOURS,
+    PROXY_REFUSALS,
     RECONNECT_MAX_SECONDS,
     RECONNECT_MIN_SECONDS,
     SLOW_REFRESH_SECONDS,
     STREAM_SILENCE_SECONDS,
 )
+from .proxy import ProxyClient, ProxyKeyError, ProxyRefusedError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -47,6 +45,16 @@ type CoolerControlConfigEntry = ConfigEntry[CoolerControlCoordinator]
 STREAMS = ("status", "health", "modes", "alerts", "system")
 KIND_TEMP = "Temp"
 KIND_CHANNEL = "Channel"
+
+
+@dataclass(frozen=True)
+class Login:
+    """One person who may make changes for a while."""
+
+    session: str
+    user: str
+    expires: datetime
+    cancel: CALLBACK_TYPE
 
 
 @dataclass
@@ -72,6 +80,8 @@ class CoolerControlData:
     settings: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     alerts: dict[str, dict[str, Any]] = field(default_factory=dict)
     power: dict[str, Any] = field(default_factory=dict)
+    control: bool = False
+    proxy_version: str | None = None
 
     def channel_info(self, uid: str, channel: str) -> dict[str, Any]:
         """Return the description of a channel."""
@@ -89,16 +99,6 @@ class CoolerControlData:
             for name, info in device["info"]["channels"].items()
             if (info.get("speed_options") or {}).get("fixed_enabled")
         ]
-
-
-def channel_key(uid: str, channel: str) -> str:
-    """Return the key that identifies a channel in the options."""
-    return f"{uid}/{channel}"
-
-
-def looks_like_pump(name: str, label: str) -> bool:
-    """Guess from its names whether a channel drives a pump."""
-    return "pump" in f"{name} {label}".lower()
 
 
 def _parse_status(devices: list[dict[str, Any]]) -> dict[str, DeviceReading]:
@@ -120,7 +120,10 @@ class CoolerControlCoordinator(DataUpdateCoordinator[CoolerControlData]):
     config_entry: CoolerControlConfigEntry
 
     def __init__(
-        self, hass: HomeAssistant, entry: CoolerControlConfigEntry, client: CoolerControlClient
+        self,
+        hass: HomeAssistant,
+        entry: CoolerControlConfigEntry,
+        client: CoolerControlClient | ProxyClient,
     ) -> None:
         """Initialize the coordinator."""
         super().__init__(
@@ -134,33 +137,15 @@ class CoolerControlCoordinator(DataUpdateCoordinator[CoolerControlData]):
         self._pending: dict[str, DeviceReading] | None = None
         self._last_publish = 0.0
         self._refresh_lock = asyncio.Lock()
+        self._news: deque[tuple[str, Any]] = deque(maxlen=200)
         self._alert_listeners: list[Callable[[dict[str, Any]], None]] = []
-
-    # Options
+        self.login_hours = LOGIN_HOURS[0]
+        self._logins: dict[str, Login] = {}
 
     @property
     def control_enabled(self) -> bool:
-        """Whether the user allowed changes from Home Assistant."""
-        return bool(self.config_entry.options.get(CONF_ENABLE_CONTROL, False))
-
-    def is_pump(self, uid: str, channel: str) -> bool:
-        """Whether a channel gets the higher pump minimum."""
-        chosen = self.config_entry.options.get(CONF_PUMP_CHANNELS, [])
-        return channel_key(uid, channel) in chosen or looks_like_pump(
-            channel, self.data.channel_label(uid, channel)
-        )
-
-    def duty_limits(self, uid: str, channel: str) -> tuple[int, int]:
-        """Return the lowest and highest manual duty allowed."""
-        options = self.data.channel_info(uid, channel).get("speed_options") or {}
-        entry_options = self.config_entry.options
-        floor = (
-            entry_options.get(CONF_MIN_PUMP_DUTY, DEFAULT_MIN_PUMP_DUTY)
-            if self.is_pump(uid, channel)
-            else entry_options.get(CONF_MIN_FAN_DUTY, DEFAULT_MIN_FAN_DUTY)
-        )
-        highest = int(options.get("max_duty", 100))
-        return min(max(int(options.get("min_duty", 0)), int(floor)), highest), highest
+        """Whether changes are possible. Only a proxy can offer that."""
+        return isinstance(self.client, ProxyClient) and self.data.control
 
     # Fetching
 
@@ -168,11 +153,16 @@ class CoolerControlCoordinator(DataUpdateCoordinator[CoolerControlData]):
         """Load everything. Used for the first refresh and by update_entity."""
         try:
             data = await self._fetch_all()
+        except ProxyKeyError as err:
+            # Ask for a new code, but keep trying: a restarting proxy can look the same.
+            self.config_entry.async_start_reauth(self.hass)
+            raise UpdateFailed(str(err)) from err
         except (CoolerControlAuthError, CoolerControlCertificateError) as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except CoolerControlError as err:
             raise UpdateFailed(str(err)) from err
         self.connected = True
+        self._abort_pairing_request()
         self._pending = None
         self._last_publish = self.hass.loop.time()
         return data
@@ -188,31 +178,39 @@ class CoolerControlCoordinator(DataUpdateCoordinator[CoolerControlData]):
 
     async def _fetch_definitions(self, data: CoolerControlData) -> None:
         """Load what has no change event of its own."""
-        client = self.client
-        data.health = await client.health()
-        data.devices = {device["uid"]: device for device in await client.devices()}
-        data.modes = {mode["uid"]: mode["name"] for mode in await client.modes()}
-        data.active_mode = await client.active_mode()
-        data.profiles = {profile["uid"]: profile["name"] for profile in await client.profiles()}
-        data.alerts = {alert["uid"]: alert for alert in await client.alerts()}
-        settings: dict[tuple[str, str], dict[str, Any]] = {}
-        for uid in {uid for uid, _ in data.controllable_channels()}:
-            with suppress(CoolerControlNotFoundError):
-                for setting in await client.device_settings(uid):
-                    settings[(uid, setting["channel_name"])] = setting
-        data.settings = settings
-        try:
-            data.power = await client.power_profiles() or {}
-        except CoolerControlNotFoundError:
-            data.power = {}
+        raw = await self.client.definitions()
+        data.health = raw["health"]
+        data.devices = {device["uid"]: device for device in raw["devices"]}
+        data.modes = {mode["uid"]: mode["name"] for mode in raw["modes"]}
+        data.active_mode = raw["active_mode"]
+        data.profiles = {profile["uid"]: profile["name"] for profile in raw["profiles"]}
+        data.alerts = {alert["uid"]: alert for alert in raw["alerts"]}
+        data.settings = {
+            (uid, setting["channel_name"]): setting
+            for uid, settings in raw["settings"].items()
+            for setting in settings
+        }
+        data.power = raw["power"]
+        data.control = bool(raw.get("control"))
+        data.proxy_version = raw.get("proxy")
 
     async def async_refresh_definitions(self) -> None:
         """Reload modes, profiles, settings and alerts into the current state."""
         async with self._refresh_lock:
+            self._news.clear()
             fresh = CoolerControlData()
             await self._fetch_definitions(fresh)
             health = await self.client.device_health()
             data = self.data
+            # Events that came in meanwhile are newer than what was fetched.
+            news = list(self._news)
+            for name, payload in news:
+                if name == "mode":
+                    fresh.active_mode = payload.get("uid")
+                elif name == "alert" and payload.get("uid") in fresh.alerts:
+                    fresh.alerts[payload["uid"]]["state"] = payload["state"]
+            health_changed = any(name not in ("mode", "alert") for name, _ in news)
+            turned_on = fresh.control and not data.control
             for name in (
                 "health",
                 "devices",
@@ -222,9 +220,17 @@ class CoolerControlCoordinator(DataUpdateCoordinator[CoolerControlData]):
                 "settings",
                 "alerts",
                 "power",
+                "control",
+                "proxy_version",
             ):
                 setattr(data, name, getattr(fresh, name))
-            self._set_health(*self._parse_health(health))
+            if turned_on:
+                # Changes were turned on at the computer. Load their entities.
+                self.hass.config_entries.async_schedule_reload(self.config_entry.entry_id)
+            if health_changed:
+                self.async_update_listeners()
+            else:
+                self._set_health(*self._parse_health(health))
 
     @staticmethod
     def _parse_health(health: dict[str, Any]) -> tuple[set[tuple[str, str, str]], set[str]]:
@@ -267,11 +273,14 @@ class CoolerControlCoordinator(DataUpdateCoordinator[CoolerControlData]):
     async def _run_stream(self) -> None:
         delay = RECONNECT_MIN_SECONDS
         first = True
+        refusals = 0
         while True:
             try:
                 if not first:
                     fresh = await self._fetch_all()
                     self._set_connected(True)
+                    refusals = 0
+                    self._abort_pairing_request()
                     self._pending = None
                     self._publish(fresh)
                     _LOGGER.info("Connected to %s again", self.config_entry.title)
@@ -283,6 +292,13 @@ class CoolerControlCoordinator(DataUpdateCoordinator[CoolerControlData]):
                     except (KeyError, TypeError, AttributeError, IndexError):
                         _LOGGER.exception("Unexpected %s event", name)
                 reason = "the daemon closed the stream"
+            except ProxyKeyError as err:
+                # Unlike CoolerControl, the proxy has no lockout, so trying on is harmless.
+                reason = str(err)
+                refusals += 1
+                if refusals == PROXY_REFUSALS:
+                    _LOGGER.warning("%s: %s", self.config_entry.title, err)
+                    self.config_entry.async_start_reauth(self.hass)
             except (CoolerControlAuthError, CoolerControlCertificateError) as err:
                 _LOGGER.warning("%s refused the connection: %s", self.config_entry.title, err)
                 self._set_connected(False)
@@ -299,6 +315,13 @@ class CoolerControlCoordinator(DataUpdateCoordinator[CoolerControlData]):
             self._set_connected(False)
             await asyncio.sleep(delay + random.uniform(0, 1))
             delay = min(delay * 2, RECONNECT_MAX_SECONDS)
+
+    @callback
+    def _abort_pairing_request(self) -> None:
+        """Withdraw the request for a new pairing code once the old key works again."""
+        if isinstance(self.client, ProxyClient):
+            for flow in self.config_entry.async_get_active_flows(self.hass, {SOURCE_REAUTH}):
+                self.hass.config_entries.flow.async_abort(flow["flow_id"])
 
     async def _run_slow_refresh(self) -> None:
         while True:
@@ -329,6 +352,10 @@ class CoolerControlCoordinator(DataUpdateCoordinator[CoolerControlData]):
     @callback
     def _handle_event(self, name: str, payload: Any) -> None:
         data = self.data
+        if name in ("mode", "alert", "failsafe", "unreachable", "health") and not (
+            name == "alert" and payload.get("missed")
+        ):
+            self._news.append((name, payload))
         if name == "status":
             self._handle_status(payload.get("devices") or [])
         elif name == "failsafe":
@@ -350,7 +377,9 @@ class CoolerControlCoordinator(DataUpdateCoordinator[CoolerControlData]):
             # A mode changes channel settings, which are only visible by asking.
             self._schedule_refresh()
         elif name == "alert":
-            if (alert := data.alerts.get(payload["uid"])) is not None:
+            if payload.get("missed"):
+                pass  # Old news. The definitions already have the current state.
+            elif (alert := data.alerts.get(payload["uid"])) is not None:
                 alert["state"] = payload["state"]
             else:
                 self._schedule_refresh()
@@ -378,7 +407,6 @@ class CoolerControlCoordinator(DataUpdateCoordinator[CoolerControlData]):
         ready, self._pending = self._pending, _parse_status(devices)
         if ready is None:
             return
-        # Kept current even between publishes, for the check that guards a shutdown alert.
         self.data.readings = ready
         if self.hass.loop.time() - self._last_publish >= self._interval:
             self._publish(self.data)
@@ -423,86 +451,78 @@ class CoolerControlCoordinator(DataUpdateCoordinator[CoolerControlData]):
         """Whether a device answers."""
         return self.connected and uid in self.data.devices and uid not in self.data.unreachable
 
-    # Writing
+    # Changing
 
-    async def async_write(self, call: Callable[[CoolerControlClient], Any]) -> None:
-        """Run a change, then load the result."""
-        if not self.control_enabled:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="control_disabled",
-                translation_placeholders={"host": self.config_entry.title},
-            )
-        try:
-            await call(self.client)
-        except CoolerControlAuthError as err:
-            self.config_entry.async_start_reauth(self.hass)
-            raise HomeAssistantError(str(err)) from err
-        except CoolerControlForbiddenError as err:
-            raise HomeAssistantError(
-                translation_domain=DOMAIN,
-                translation_key="token_read_only",
-                translation_placeholders={"host": self.config_entry.title},
-            ) from err
-        except CoolerControlError as err:
-            raise HomeAssistantError(f"CoolerControl refused the change: {err}") from err
+    async def async_login(self, context: Context | None, code: str) -> None:
+        """Log in the person behind an action, with an authenticator code."""
+        user_id, user = await self._async_get_person(context)
+        session, seconds = await self._async_ask(
+            self._proxy.unlock(user, code, self.login_hours), user_id
+        )
+        self._forget_login(user_id)
+        expires = dt_util.utcnow() + timedelta(seconds=seconds)
+
+        @callback
+        def expire(_: Any) -> None:
+            self._logins.pop(user_id, None)
+            self.async_update_listeners()
+
+        self._logins[user_id] = Login(
+            session, user, expires, async_call_later(self.hass, seconds, expire)
+        )
+        self.async_update_listeners()
+
+    async def async_logout(self) -> None:
+        """End every login. Forgets them here even when the proxy cannot be told."""
+        self.async_forget_logins()
+        await self._async_ask(self._proxy.lock(), None)
+
+    @callback
+    def async_forget_logins(self) -> None:
+        """Drop the sessions, which exist in memory only."""
+        for user_id in list(self._logins):
+            self._forget_login(user_id)
+        self.async_update_listeners()
+
+    def _forget_login(self, user_id: str) -> None:
+        if (login := self._logins.pop(user_id, None)) is not None:
+            login.cancel()
+
+    @property
+    def logins(self) -> list[Login]:
+        """Return who is logged in."""
+        return list(self._logins.values())
+
+    async def async_write(self, context: Context | None, action: str, args: dict[str, Any]) -> None:
+        """Make a change for the person behind an action, then load the result."""
+        proxy = self._proxy
+        user_id, user = await self._async_get_person(context)
+        if (login := self._logins.get(user_id)) is None:
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="login_needed")
+        await self._async_ask(proxy.write(user, login.session, action, args), user_id)
         await self._refresh_quietly()
 
-    async def async_update_alert(self, alert_uid: str, changes: dict[str, Any]) -> None:
-        """Change an alert, refusing one that would shut the computer down at once."""
+    @property
+    def _proxy(self) -> ProxyClient:
+        if not isinstance(self.client, ProxyClient):
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="proxy_needed")
+        return self.client
 
-        async def change(client: CoolerControlClient) -> None:
-            # The daemon replaces the whole alert, so start from its current definition.
-            alerts = {alert["uid"]: alert for alert in await client.alerts()}
-            if (alert := alerts.get(alert_uid)) is None:
-                raise CoolerControlNotFoundError("the alert no longer exists")
-            updated = {**alert, **changes}
-            if updated.get("enabled", True) and updated.get("shutdown_on_activation"):
-                self._check_shutdown_alert(updated, _parse_status(await client.status()))
-            updated.pop("state", None)
-            updated.pop("source_states", None)
-            await client.update_alert(updated)
+    async def _async_get_person(self, context: Context | None) -> tuple[str, str]:
+        """Return the user behind an action. Automations have none, and are refused."""
+        user_id = context.user_id if context else None
+        user = await self.hass.auth.async_get_user(user_id) if user_id else None
+        if user_id is None or user is None or user.system_generated:
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key="person_needed")
+        return user_id, f"{user.name} [{user_id[:8]}]"
 
-        await self.async_write(change)
-
-    def _check_shutdown_alert(
-        self, alert: dict[str, Any], readings: dict[str, DeviceReading]
-    ) -> None:
-        """Refuse a shutdown alert that is already out of range, or cannot be checked."""
-        sources = alert.get("channel_sources") or [alert["channel_source"]]
-        for source in sources:
-            value = source_value(source, readings)
-            name = source["channel_name"]
-            temps = self.data.devices.get(source["device_uid"], {}).get("info", {}).get("temps", {})
-            label = temps.get(name, {}).get("label") or self.data.channel_label(
-                source["device_uid"], name
-            )
-            if value is None:
-                raise HomeAssistantError(
-                    translation_domain=DOMAIN,
-                    translation_key="shutdown_unreadable",
-                    translation_placeholders={"channel": label},
-                )
-            if not alert["min"] <= value <= alert["max"]:
-                raise HomeAssistantError(
-                    translation_domain=DOMAIN,
-                    translation_key="shutdown_immediate",
-                    translation_placeholders={
-                        "channel": label,
-                        "value": f"{value:g}",
-                        "min": f"{alert['min']:g}",
-                        "max": f"{alert['max']:g}",
-                    },
-                )
-
-
-def source_value(source: dict[str, Any], readings: dict[str, DeviceReading]) -> float | None:
-    """Return the value an alert source is watching."""
-    if (reading := readings.get(source["device_uid"])) is None:
-        return None
-    name = source["channel_name"]
-    metric = source["channel_metric"]
-    if metric == "Temp":
-        return reading.temps.get(name)
-    key = {"Duty": "duty", "Load": "duty", "RPM": "rpm", "Freq": "freq"}.get(metric)
-    return reading.channels.get(name, {}).get(key) if key else None
+    async def _async_ask(self, request: Awaitable[Any], user_id: str | None) -> Any:
+        try:
+            return await request
+        except ProxyRefusedError as err:
+            if err.code == "login" and user_id is not None:
+                self._forget_login(user_id)
+                self.async_update_listeners()
+            raise HomeAssistantError(str(err)) from err
+        except CoolerControlError as err:
+            raise HomeAssistantError(f"The change was not confirmed: {err}") from err

@@ -157,4 +157,6 @@ class AlertSensor(CoolerControlEntity, BinarySensorEntity):
 
     async def async_set_alert(self, **changes: Any) -> None:
         """Change the thresholds or behaviour."""
-        await self.coordinator.async_update_alert(self._uid, changes)
+        await self.coordinator.async_write(
+            self._context, "set_alert", {"alert": self._uid, **changes}
+        )

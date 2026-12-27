@@ -1,14 +1,14 @@
-"""Small async client for the CoolerControl daemon API (5.1 and 5.2)."""
+"""Small async client for the CoolerControl daemon API (5.1 and 5.2). It only reads."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Iterable
+from contextlib import suppress
 import hashlib
 import json
 import ssl
 from typing import Any
-import uuid
 
 import aiohttp
 from yarl import URL
@@ -30,7 +30,7 @@ class CoolerControlAuthError(CoolerControlError):
 
 
 class CoolerControlForbiddenError(CoolerControlError):
-    """The token is valid but has no write access."""
+    """The token has too few rights."""
 
 
 class CoolerControlNotFoundError(CoolerControlError):
@@ -123,13 +123,12 @@ class CoolerControlClient:
             raise CoolerControlConnectionError(message)
         raise CoolerControlError(message)
 
-    async def _request(self, method: str, *parts: str, body: Any = None) -> Any:
+    async def _request(self, method: str, *parts: str) -> Any:
         try:
             async with self._session.request(
                 method,
                 self._url(parts),
                 headers=self._headers,
-                json=body,
                 ssl=self._ssl,
                 allow_redirects=False,
                 timeout=REQUEST_TIMEOUT,
@@ -189,57 +188,31 @@ class CoolerControlClient:
         """Return the system power profile state."""
         return await self._request("GET", "power-profiles")
 
-    async def has_write_access(self) -> bool:
-        """Test the token's rights without changing anything.
+    async def definitions(self) -> dict[str, Any]:
+        """Return everything that is not a live value."""
+        devices = await self.devices()
+        settings = {}
+        for device in devices:
+            channels = device["info"].get("channels", {}).values()
+            if any((item.get("speed_options") or {}).get("fixed_enabled") for item in channels):
+                with suppress(CoolerControlNotFoundError):
+                    settings[device["uid"]] = await self.device_settings(device["uid"])
+        power: dict[str, Any] = {}
+        with suppress(CoolerControlNotFoundError):
+            power = await self.power_profiles() or {}
+        return {
+            "health": await self.health(),
+            "devices": devices,
+            "modes": await self.modes(),
+            "active_mode": await self.active_mode(),
+            "profiles": await self.profiles(),
+            "alerts": await self.alerts(),
+            "settings": settings,
+            "power": power,
+        }
 
-        Activating a mode that does not exist is refused either way: with 403 for a
-        read-only token, and with 404 for one that may write.
-        """
-        try:
-            await self._request("POST", "modes-active", str(uuid.uuid4()))
-        except CoolerControlForbiddenError:
-            return False
-        except CoolerControlNotFoundError:
-            return True
-        return True
-
-    # Writing
-
-    async def activate_mode(self, mode_uid: str) -> None:
-        """Apply a saved mode."""
-        await self._request("POST", "modes-active", mode_uid)
-
-    async def set_manual(self, device_uid: str, channel: str, duty: int) -> None:
-        """Set a fixed duty."""
-        await self._request(
-            "PUT", "devices", device_uid, "settings", channel, "manual", body={"speed_fixed": duty}
-        )
-
-    async def set_profile(self, device_uid: str, channel: str, profile_uid: str) -> None:
-        """Assign a profile."""
-        await self._request(
-            "PUT",
-            "devices",
-            device_uid,
-            "settings",
-            channel,
-            "profile",
-            body={"profile_uid": profile_uid},
-        )
-
-    async def reset_channel(self, device_uid: str, channel: str) -> None:
-        """Hand a channel back to its default control."""
-        await self._request("PUT", "devices", device_uid, "settings", channel, "reset")
-
-    async def set_lighting(self, device_uid: str, channel: str, body: dict[str, Any]) -> None:
-        """Set a lighting mode."""
-        await self._request(
-            "PUT", "devices", device_uid, "settings", channel, "lighting", body=body
-        )
-
-    async def update_alert(self, alert: dict[str, Any]) -> None:
-        """Replace an alert definition."""
-        await self._request("PUT", "alerts", body=alert)
+    async def close(self) -> None:
+        """Do nothing: the session belongs to Home Assistant."""
 
     # Streaming
 

@@ -2,21 +2,24 @@
 
 from __future__ import annotations
 
-from homeassistant.const import CONF_HOST, CONF_PORT, CONF_TOKEN
+from homeassistant.const import CONF_HOST, CONF_PORT, CONF_TOKEN, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import (
-    config_validation as cv,
     device_registry as dr,
     entity_registry as er,
+    issue_registry as ir,
 )
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceEntry
-from homeassistant.helpers.typing import ConfigType
 
 from .api import CoolerControlClient
 from .const import (
+    CONF_CLIENT_ID,
+    CONF_CONNECTION,
     CONF_FINGERPRINT,
+    CONF_KEY,
     CONF_USE_TLS,
+    CONNECTION_DIRECT,
     CONTROL_PLATFORMS,
     CONTROL_PREFIX,
     DOMAIN,
@@ -24,31 +27,40 @@ from .const import (
 )
 from .coordinator import CoolerControlConfigEntry, CoolerControlCoordinator
 from .entity import device_identifier, host_device_info
-from .services import async_setup_services
-
-CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
-
-
-async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Register the actions."""
-    async_setup_services(hass)
-    return True
+from .proxy import ProxyClient
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: CoolerControlConfigEntry) -> bool:
     """Connect to one daemon."""
-    client = CoolerControlClient(
-        async_get_clientsession(hass),
-        entry.data[CONF_HOST],
-        entry.data[CONF_PORT],
-        entry.data[CONF_TOKEN],
-        use_tls=entry.data[CONF_USE_TLS],
-        fingerprint=entry.data.get(CONF_FINGERPRINT),
-    )
+    client: CoolerControlClient | ProxyClient
+    direct = entry.data.get(CONF_CONNECTION, CONNECTION_DIRECT) == CONNECTION_DIRECT
+    if direct:
+        client = CoolerControlClient(
+            async_get_clientsession(hass),
+            entry.data[CONF_HOST],
+            entry.data[CONF_PORT],
+            entry.data[CONF_TOKEN],
+            use_tls=entry.data[CONF_USE_TLS],
+            fingerprint=entry.data.get(CONF_FINGERPRINT),
+        )
+    else:
+        client = ProxyClient(
+            entry.data[CONF_HOST],
+            entry.data[CONF_PORT],
+            entry.data[CONF_CLIENT_ID],
+            entry.data[CONF_KEY],
+        )
+    _update_issue(hass, entry, direct)
     coordinator = CoolerControlCoordinator(hass, entry, client)
-    await coordinator.async_config_entry_first_refresh()
+    try:
+        await coordinator.async_config_entry_first_refresh()
+    except BaseException:
+        await client.close()
+        raise
+    entry.async_on_unload(client.close)
+    entry.async_on_unload(coordinator.async_forget_logins)
     entry.runtime_data = coordinator
-    _remove_obsolete_entities(hass, coordinator)
+    _remove_obsolete_entities(hass, coordinator, direct)
     # The platforms load in any order, and the devices refer to this one.
     host_device = dr.async_get(hass).async_get_or_create(
         config_entry_id=entry.entry_id, **host_device_info(coordinator)
@@ -88,17 +100,45 @@ def _platforms(coordinator: CoolerControlCoordinator) -> list:
 
 
 @callback
-def _remove_obsolete_entities(hass: HomeAssistant, coordinator: CoolerControlCoordinator) -> None:
-    """Drop control entities after control is turned off, and entities of deleted alerts."""
+def _update_issue(hass: HomeAssistant, entry: CoolerControlConfigEntry, direct: bool) -> None:
+    """Recommend the proxy while a computer is connected directly."""
+    issue_id = f"direct_connection_{entry.entry_id}"
+    if not direct:
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
+        return
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        issue_id,
+        is_fixable=False,
+        severity=ir.IssueSeverity.WARNING,
+        learn_more_url="https://github.com/rahlquist/ha-coolercontrol#readme",
+        translation_key="direct_connection",
+        translation_placeholders={"host": entry.title},
+    )
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: CoolerControlConfigEntry) -> None:
+    """Clean up after a computer is removed."""
+    ir.async_delete_issue(hass, DOMAIN, f"direct_connection_{entry.entry_id}")
+
+
+@callback
+def _remove_obsolete_entities(
+    hass: HomeAssistant, coordinator: CoolerControlCoordinator, direct: bool
+) -> None:
+    """Drop the controls of version 1, those of direct connections, and deleted alerts."""
     entry = coordinator.config_entry
     registry = er.async_get(hass)
     prefix = f"{entry.entry_id}_"
     for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
         key = entity.unique_id.removeprefix(prefix)
         is_control = key.startswith(f"{CONTROL_PREFIX}_")
-        alert_uid = key.removeprefix(f"{CONTROL_PREFIX}_").partition("alert_")[2]
-        is_alert = key.removeprefix(f"{CONTROL_PREFIX}_").startswith("alert_")
-        if (is_control and not coordinator.control_enabled) or (
-            is_alert and alert_uid not in coordinator.data.alerts
+        kind, _, uid = key.removeprefix(f"{CONTROL_PREFIX}_").partition("alert_")
+        is_old_alert = not kind and uid not in coordinator.data.alerts
+        if (
+            entity.domain in (Platform.BUTTON, Platform.NUMBER)
+            or (is_control and direct)
+            or is_old_alert
         ):
             registry.async_remove(entity.entity_id)

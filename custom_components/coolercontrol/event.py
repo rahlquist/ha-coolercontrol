@@ -51,6 +51,9 @@ class AlertEvent(CoolerControlEntity, EventEntity):
                 "name": alert.get("name"),
                 "message": alert.get("message"),
                 "silenced": alert.get("silenced", False),
+                # An alert from while Home Assistant was away, and when it happened.
+                "missed": alert.get("missed", False),
+                "time": alert.get("timestamp") or alert.get("received"),
             },
         )
         self.async_write_ha_state()
