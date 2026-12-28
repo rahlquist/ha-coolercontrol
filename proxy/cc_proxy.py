@@ -44,7 +44,7 @@ import tomllib
 from typing import Any
 from urllib.parse import quote, urlsplit
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 PROTOCOL = 1
 
 CONFIG_FILE = Path(os.environ.get("CC_PROXY_CONFIG", "/etc/cc-proxy/config.toml"))
@@ -1321,6 +1321,28 @@ def command_check(_: argparse.Namespace) -> None:
     sys.exit(1 if problems else 0)
 
 
+def command_wait_address(args: argparse.Namespace) -> None:
+    """Wait until this computer has the configured address, so the service can bind it.
+
+    A boot can hand the address out after the service starts. Binding it then fails, so systemd
+    would restart us a few times until it appears. Waiting here keeps that out of the journal.
+    """
+    address = Config.load().listen
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    deadline = time.monotonic() + args.timeout
+    while True:
+        with socket.socket(family, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind((address, 0))
+            except OSError:
+                pass
+            else:
+                return
+        if time.monotonic() >= deadline:
+            sys.exit(f"This computer does not have the address {address} yet.")
+        time.sleep(1)
+
+
 def run_front(_: argparse.Namespace) -> None:
     """Run the network side."""
     for folder in ("clients", "pairings"):
@@ -1360,10 +1382,12 @@ def main() -> None:
     add("enable-changes", command_enable_changes, "allow changes with an authenticator code")
     add("disable-changes", command_disable_changes, "go back to read-only")
     add("check", command_check, "look for security mistakes")
+    wait = add("wait-for-address", command_wait_address, "wait for the configured address (systemd)")
+    wait.add_argument("--timeout", type=float, default=60.0, help="seconds to wait")
     add("front", run_front, "run the network service (used by systemd)")
     add("writer", run_writer, "run the writer service (used by systemd)")
     args = parser.parse_args()
-    if args.run not in (run_front, run_writer) and os.geteuid() != 0:
+    if args.run not in (run_front, run_writer, command_wait_address) and os.geteuid() != 0:
         sys.exit("Run this with sudo.")
     try:
         args.run(args)

@@ -8,7 +8,10 @@ StartLimitIntervalSec=0
 [Service]
 Type=notify
 NotifyAccess=main
-TimeoutStartSec=30
+TimeoutStartSec=120
+# A boot can hand out this computer's address after the service starts. Wait for it instead of
+# failing to bind and letting systemd restart us.
+ExecStartPre=@PYTHON@ -I /usr/local/lib/cc-proxy/cc_proxy.py wait-for-address
 User=cc-proxy
 Group=cc-proxy
 SupplementaryGroups=cc-proxy-writer
