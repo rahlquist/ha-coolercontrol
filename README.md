@@ -52,6 +52,9 @@ The installer writes `/etc/cc-proxy/config.toml`, installs two systemd services,
 secrets in `/etc/cc-proxy/` and `/var/lib/cc-proxy/`, readable by root only. Re-running it is how you
 update the proxy after `git pull`.
 
+On boot the proxy waits for its address before it starts, so a slow DHCP lease cannot leave it
+stopped.
+
 ## 2. Install the integration
 
 ### Home Assistant 2026.11 and newer — Marketplace
